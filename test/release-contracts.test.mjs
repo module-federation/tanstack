@@ -43,6 +43,9 @@ const { eagerShared, resolveShared } = await import(
 const { tanstackStartModuleFederation: tanstackStartRsbuildModuleFederation } = await import(
   pathToFileURL(join(packageRoot, "dist", "rsbuild.js")).href
 );
+const { createContainerClientCompile, createServerOnlyModuleCheck } = await import(
+  pathToFileURL(join(packageRoot, "dist", "server-container.js")).href
+);
 
 function upstreamOptions(options) {
   const plugins = tanstackStartModuleFederation(options);
@@ -578,6 +581,126 @@ test("Rsbuild SSR remotes ship a Node container with the browser assets", async 
     type: "commonjs-module",
   });
 });
+
+test("server containers reject the modules TanStack Start keeps out of the browser", () => {
+  const check = createServerOnlyModuleCheck({ container: "remoteEntry.ssr.cjs" });
+  const code = "export const value = 1;\n";
+  for (const id of ["/app/src/db.server.ts", "/app/src/db.server.tsx?tsr-split=component"]) {
+    assert.throws(
+      () => check(code, id),
+      /db\.server\.tsx? is a \*\.server\.\* file.*remoteEntry\.ssr\.cjs/,
+    );
+  }
+  for (const [importCode, specifier] of [
+    ['import "@tanstack/react-start/server-only";', "@tanstack/react-start/server-only"],
+    ["import { getRequest } from '@tanstack/solid-start/server';", "@tanstack/solid-start/server"],
+    ['const s = await import("@tanstack/vue-start/server");', "@tanstack/vue-start/server"],
+    ['export * from "@tanstack/react-start/server";', "@tanstack/react-start/server"],
+  ]) {
+    assert.throws(() => check(importCode, "/app/src/card.tsx"), {
+      message: new RegExp(`imports ${specifier},`),
+    });
+  }
+  // Packages, other entry points, and modules whose server-only imports Start's compiler
+  // removed from server function handlers pass.
+  check('import "@tanstack/react-start/server-only";', "/app/node_modules/lib/db.server.js");
+  check('import { createSsrRpc } from "@tanstack/react-start/ssr-rpc";', "/app/src/server.ts");
+  check('import "@tanstack/react-start/server-entry";', "/app/src/db.server/index.ts");
+  // Rsbuild checks TypeScript before its type imports are erased.
+  check('import type { Ctx } from "@tanstack/react-start/server";', "/app/src/card.tsx");
+  check('export type { Ctx } from "@tanstack/react-start/server";', "/app/src/card.tsx");
+  check('// Not "@tanstack/react-start/server-only" here.', "/app/src/card.tsx");
+
+  const warnings = [];
+  const devCheck = createServerOnlyModuleCheck({
+    container: "remoteEntry.ssr.cjs",
+    warn: (message) => warnings.push(message),
+  });
+  devCheck(code, "/app/src/db.server.ts");
+  assert.equal(warnings.length, 1);
+});
+
+test("server containers compile their modules as TanStack Start compiles the browser", async () => {
+  const files = {
+    "/app/src/env.ts": 'export { createServerOnlyFn as serverOnly } from "@tanstack/react-start";',
+    "/app/src/probe.ts": [
+      'import { createIsomorphicFn, createMiddleware } from "@tanstack/react-start";',
+      'import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";',
+      'import { serverOnly } from "./env";',
+      'import { secret } from "./secret.server";',
+      "export const readSecret = createServerOnlyFn(() => `SECRET-ONLY ${secret}`);",
+      // Like Start, the compiler follows aliases in modules that name a factory.
+      'export const readAliased = serverOnly(() => "SECRET-ALIASED");',
+      "const iso = createIsomorphicFn();",
+      'export const readTheme = iso.client(() => "client").server(() => "SECRET-ISO");',
+      "export const n = (42).toString();",
+      'const mw = createMiddleware().server(({ next }) => next({ context: "SECRET-MW" }));',
+      'export const fn = createServerFn().middleware([mw]).handler(async () => "HANDLER");',
+    ].join("\n"),
+  };
+  const host = {
+    mode: "build",
+    resolve: async (source) => (source === "./env" ? "/app/src/env.ts" : null),
+    load: async (id) => files[id],
+  };
+  const options = { container: "remoteEntry.ssr.js", envName: "mf_server" };
+  const { compile } = await createContainerClientCompile({
+    ...options,
+    root: join(root, "apps", "vite-remote"),
+  });
+  const { code } = await compile(files["/app/src/probe.ts"], "/app/src/probe.ts", host);
+  assert.doesNotMatch(code, /SECRET|secret\.server/);
+  assert.match(code, /createServerOnlyFn\(\) functions can only be called on the server!/);
+  assert.match(code, /readTheme = \(\) => "client"/);
+  // Server functions are left to Start's server compile.
+  assert.match(code, /\.handler\(async \(\) => "HANDLER"\)/);
+  // Other packages are compiled like the app; TanStack's own run on the server.
+  const library = await compile(files["/app/src/probe.ts"], "/app/node_modules/auth/x.js", host);
+  assert.doesNotMatch(library.code, /SECRET/);
+  const tanstack = "/app/node_modules/@tanstack/start-client-core/dist/esm/getStartOptions.js";
+  assert.equal(await compile(files["/app/src/probe.ts"], tanstack, host), null);
+
+  // Without Start's compiler, app modules that use the factories stop the build.
+  const missing = await createContainerClientCompile({ ...options, root: "/missing" });
+  await assert.rejects(
+    missing.compile(files["/app/src/probe.ts"], "/app/src/probe.ts", host),
+    /probe\.ts uses createServerOnlyFn.*could not load TanStack Start's compiler/,
+  );
+  const mention = "// Unlike createMiddlewares, this is plain.";
+  assert.equal(await missing.compile(mention, "/app/src/plain.ts", host), null);
+});
+
+// The Vite build waits for Module Federation's 10s module-parse timeout.
+for (const [bundler, app, config] of [
+  ["Vite", "vite-remote", "vite.config.ts"],
+  ["Rsbuild", "rsbuild-ssr-remote", "rsbuild.config.ts"],
+]) {
+  test(`${bundler} remotes fail to build when they expose a *.server.* module`, () => {
+    const source = join(root, "apps", app);
+    const copy = mkdtempSync(join(tmpdir(), "mf-tanstack-server-only-"));
+    try {
+      cpSync(source, copy, {
+        filter: (path) => !/[\\/](dist|node_modules)$/.test(path),
+        recursive: true,
+      });
+      symlinkSync(join(source, "node_modules"), join(copy, "node_modules"), "dir");
+      const configPath = join(copy, config);
+      writeFileSync(
+        configPath,
+        readFileSync(configPath, "utf8").replace(
+          "./src/server-functions.ts",
+          "./src/greeting.server.ts",
+        ),
+      );
+      const bin = join(source, "node_modules", ".bin", bundler.toLowerCase());
+      const result = spawnSync(bin, ["build"], { cwd: copy, encoding: "utf8" });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stdout + result.stderr, /greeting\.server\.ts is a \*\.server\.\* file/);
+    } finally {
+      rmSync(copy, { force: true, recursive: true });
+    }
+  });
+}
 
 test("Rsbuild SSR hosts load remotes from an async-node CommonJS server", () => {
   const plugins = tanstackStartRsbuildModuleFederation({ federation: rsbuildHost, server: true });
