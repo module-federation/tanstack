@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 (2026-12-07)
+
+## What's Changed
+* chore: add Husky pre-commit checks by @dmchoi77 in https://github.com/module-federation/tanstack/pull/31
+* feat: add remote error observability by @dmchoi77 in https://github.com/module-federation/tanstack/pull/30
+* chore: adopt oxlint and oxfmt by @Nsttt in https://github.com/module-federation/tanstack/pull/33
+* feat: add adapter-backed remote stylesheet resolution by @dmchoi77 in https://github.com/module-federation/tanstack/pull/34
+* fix: keep server-only modules out of remote SSR containers by @dmchoi77 in https://github.com/module-federation/tanstack/pull/37
+* docs: defer remote hydration with `<Hydrate>` and use loaded-first in the Vite host by @dmchoi77 in https://github.com/module-federation/tanstack/pull/39
+* fix!: compile remote SSR containers for the browser before the server by @dmchoi77 in https://github.com/module-federation/tanstack/pull/38
+
+
+**Full Changelog**: https://github.com/module-federation/tanstack/compare/0.4.0...0.5.0
+
 ## 0.4.0 (2026-11-23)
 
 ## What's Changed
