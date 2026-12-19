@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 (2026-12-19)
+
+## What's Changed
+* chore(deps): update dependency vite to v8.4.4 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/69
+* fix(deps): update dependency @module-federation/vite to v1.26.1 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/70
+* chore(deps): update dependency turbo to v2.11.15 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/72
+* chore(deps): update dependency turbo to v2.11.16 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/73
+
+
+**Full Changelog**: https://github.com/module-federation/tanstack/compare/0.5.0...0.5.1
+
 ## 0.5.0 (2026-12-15)
 
 ## What's Changed
