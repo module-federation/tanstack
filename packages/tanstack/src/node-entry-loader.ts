@@ -1,5 +1,5 @@
 import type { ModuleFederation, ModuleFederationRuntimePlugin } from "@module-federation/runtime";
-import { tanstackStartSharedPackages } from "./shared";
+import { SERVER_CONTAINER_FILENAME, tanstackStartSharedPackages } from "./shared";
 import {
   DEFAULT_REMOTE_FETCH_TIMEOUT_MS,
   fetchRemoteText,
@@ -18,7 +18,6 @@ export type { RemoteErrorEvent, RemoteErrorPhase, RemoteErrorReporter } from "./
 
 type LoadEntryArgs = Parameters<NonNullable<ModuleFederationRuntimePlugin["loadEntry"]>>[0];
 type RemoteEntryExports = NonNullable<LoadEntryArgs["remoteEntryExports"]>;
-type RemoteInfo = LoadEntryArgs["remoteInfo"];
 type FederationHost = LoadEntryArgs["origin"];
 type NodeModule = typeof import("node:module");
 type RuntimeShareConfig = {
@@ -107,7 +106,7 @@ export default function nodeEntryLoaderPlugin(
   options: NodeEntryLoaderOptions = {},
 ): ModuleFederationRuntimePlugin {
   const revalidationHooks = isRevalidationEnabled(options.maxAgeMs)
-    ? createRevalidationHooks(options.maxAgeMs)
+    ? createRevalidationHooks(options.maxAgeMs, options)
     : {};
 
   return {
@@ -121,7 +120,7 @@ export default function nodeEntryLoaderPlugin(
       const { remoteInfo } = args;
       if (!isNodeServer() || !/^https?:\/\//.test(remoteInfo.entry)) return undefined;
       if (remoteInfo.type === "commonjs-module") {
-        return loadCommonJsEntry(remoteInfo, options);
+        return loadCommonJsEntry(args, options);
       }
       if (remoteInfo.type === "module" || remoteInfo.type === "esm") {
         return loadModuleEntry(args, options);
@@ -200,13 +199,18 @@ function resolvePackageRoot(specifier: string, require: NodeJS.Require) {
   );
 }
 
-async function loadCommonJsEntry(
-  { entry, entryGlobalName, name }: RemoteInfo,
-  options: NodeEntryLoaderOptions,
-) {
+async function loadCommonJsEntry(args: LoadEntryArgs, options: NodeEntryLoaderOptions) {
+  const { entry, entryGlobalName, name } = args.remoteInfo;
+  // Only this adapter's server containers name their chunks by content hash, so a deploy
+  // always changes their source. The version hashes the source this evaluates.
+  const read =
+    isRevalidationEnabled(options.maxAgeMs) &&
+    new URL(entry).pathname.endsWith(`/${SERVER_CONTAINER_FILENAME}`)
+      ? readForLoad(args.origin, name, remoteVersionUrls(args), options)
+      : undefined;
   let source: string;
   try {
-    source = await fetchRemoteText(entry, options);
+    source = await (read?.texts[read.urls.indexOf(entry)] ?? fetchRemoteText(entry, options));
   } catch (cause) {
     const error = new RemoteEntryError(
       `Could not fetch the server entry of remote "${name}" from ${entry}.`,
@@ -258,6 +262,9 @@ async function loadCommonJsEntry(
     );
     reportEntryError(options.onError, error);
     throw error;
+  }
+  if (read) {
+    recordVersion(args.origin, name, { urls: read.urls, hashes: read.hashes, vite: false });
   }
   return remoteEntry;
 }
@@ -312,6 +319,27 @@ type ViteLoader = {
 };
 
 const viteLoaders = new WeakMap<ModuleFederation, ViteLoader>();
+
+type RemoteRead = {
+  /** The manifest the remote was resolved from, if any, and the server entry it loaded. */
+  urls: string[];
+  texts: Promise<string>[];
+  /** Hash of each content; undefined for one that could not be read. */
+  hashes: Promise<(string | undefined)[]>;
+};
+
+type RemoteVersion = {
+  urls: string[];
+  /** The load's read; absent when the remote is not hashed. */
+  hashes?: Promise<(string | undefined)[]>;
+  /** The Vite loader loaded it, and keeps its own cache of entries. */
+  vite: boolean;
+  /** What the check at expiry read of the changed remote, for the reload to reuse. */
+  reread?: RemoteRead;
+};
+
+/** Remotes this plugin loaded, by host and remote name. Recorded only with `maxAgeMs`. */
+const remoteVersions = new WeakMap<ModuleFederation, Map<string, RemoteVersion>>();
 
 function registerNodeSharedModules(origin: FederationHost) {
   const requires = appRequires();
@@ -396,6 +424,16 @@ async function loadModuleEntry(args: LoadEntryArgs, options: NodeEntryLoaderOpti
   // Shared modules the host loaded since the last remote are aligned too.
   provideHostModules(args.origin, viteLoader.resolvedShared, viteLoader.require);
 
+  const revalidating = isRevalidationEnabled(options.maxAgeMs);
+  // Only a built SSR entry is loaded as is. From `remoteEntry.js`, the loader finds the SSR
+  // entry itself, and a development entry stays the same while its modules change. The read
+  // is requested before the loader's own fetch, so it reads the loaded version or an older
+  // one, and the load does not wait for it.
+  const read =
+    revalidating && isSsrEntry(entry) && !resolveViteDevEntry(entry)
+      ? readForLoad(args.origin, name, remoteVersionUrls(args), options)
+      : undefined;
+
   let remoteEntry: RemoteEntryExports | void;
   try {
     const devEntry = resolveViteDevEntry(entry);
@@ -476,7 +514,106 @@ async function loadModuleEntry(args: LoadEntryArgs, options: NodeEntryLoaderOpti
     reportEntryError(options.onError, error);
     throw error;
   }
+  if (revalidating) {
+    recordVersion(args.origin, name, {
+      urls: read?.urls ?? [],
+      hashes: read?.hashes,
+      vite: true,
+    });
+  }
   return remoteEntry;
+}
+
+function isSsrEntry(url: string) {
+  return /\.ssr\.js(?:[?#].*)?$/.test(url);
+}
+
+/**
+ * A manifest remote reaches the loader as the server entry the manifest names, so its
+ * configured entry differs from the loaded one; both identify the deployed version.
+ */
+function remoteVersionUrls({ origin, remoteInfo }: LoadEntryArgs) {
+  const configured = origin.options.remotes.find((remote) => remote.name === remoteInfo.name);
+  const configuredEntry = configured && "entry" in configured ? configured.entry : undefined;
+  return [...new Set([configuredEntry, remoteInfo.entry])].filter(
+    (url): url is string => typeof url === "string" && /^https?:\/\//.test(url),
+  );
+}
+
+/** Fetches the remote's manifest and server entry, and hashes each. */
+function readRemote(urls: string[], options: RemoteFetchOptions): RemoteRead {
+  const { createHash } = process.getBuiltinModule("node:crypto") as typeof import("node:crypto");
+  const texts = urls.map((url) => fetchRemoteText(url, options));
+  const hashes = Promise.all(
+    texts.map((text) =>
+      text.then(
+        (content) => createHash("sha256").update(content).digest("hex"),
+        () => undefined,
+      ),
+    ),
+  );
+  return { urls, texts, hashes };
+}
+
+/** Reuses what the check at expiry read, so a reload does not wait on a second read. */
+function readForLoad(
+  origin: ModuleFederation,
+  remoteName: string,
+  urls: string[],
+  options: RemoteFetchOptions,
+) {
+  const loaded = remoteVersions.get(origin)?.get(remoteName);
+  const reread = loaded?.reread;
+  if (loaded) loaded.reread = undefined;
+  return reread && reread.urls.join("\0") === urls.join("\0") ? reread : readRemote(urls, options);
+}
+
+function recordVersion(origin: ModuleFederation, remoteName: string, version: RemoteVersion) {
+  let versions = remoteVersions.get(origin);
+  if (!versions) {
+    versions = new Map();
+    remoteVersions.set(origin, versions);
+  }
+  versions.set(remoteName, version);
+}
+
+/**
+ * Whether an expired remote keeps its loaded container: its manifest and server entry did not
+ * change since the load, or could not be fetched. Node cannot unload an ES module, so every
+ * re-import of a Vite remote stays in memory. A static import keeps the modules of the
+ * container it loaded, so a new container would also split state such as React contexts.
+ * The Vite loader's own `maxAgeMs` hooks compare only the manifest and skip remotes declared
+ * by their `.ssr.js` entry, so they are not used.
+ */
+async function keepsLoadedRemote(
+  origin: ModuleFederation,
+  remoteName: string,
+  options: RemoteFetchOptions,
+) {
+  const loaded = remoteVersions.get(origin)?.get(remoteName);
+  const loadedHashes = await loaded?.hashes;
+  // A remote's own remotes are refreshed only when it is reloaded.
+  if (!loaded || !loadedHashes || loadedHashes.includes(undefined) || loadsRemotes(remoteName)) {
+    return false;
+  }
+  const read = readRemote(loaded.urls, options);
+  const hashes = await read.hashes;
+  // The manifest comes first: once it changed, the server entry it named may be gone.
+  const changed = hashes.findIndex((hash, index) => hash !== loadedHashes[index]);
+  if (changed === -1 || hashes[changed] === undefined) return true;
+  if (!hashes.includes(undefined)) loaded.reread = read;
+  return false;
+}
+
+function loadsRemotes(remoteName: string) {
+  const { __FEDERATION__ } = globalThis as typeof globalThis & {
+    __FEDERATION__?: { __INSTANCES__?: ModuleFederation[] };
+  };
+  return Boolean(
+    __FEDERATION__?.__INSTANCES__?.some(
+      (instance) => instance.name === remoteName && instance.options.remotes.length > 0,
+    ),
+  );
 }
 
 type ViteModuleRunner = { import<T>(url: string): Promise<T> };
@@ -624,7 +761,7 @@ function isRevalidationEnabled(maxAgeMs: number | undefined): maxAgeMs is number
   return typeof maxAgeMs === "number" && Number.isFinite(maxAgeMs) && maxAgeMs >= 0;
 }
 
-function createRevalidationHooks(maxAgeMs: number) {
+function createRevalidationHooks(maxAgeMs: number, fetchOptions: RemoteFetchOptions) {
   const lastLoadedAtByOrigin = new WeakMap<ModuleFederation, Map<string, number>>();
   // Re-registration is synchronous, but loading and evaluating the new entry is not. Keep a
   // per-remote barrier so concurrent expired requests share that asynchronous revalidation.
@@ -652,11 +789,22 @@ function createRevalidationHooks(maxAgeMs: number) {
         lastLoadedAt.delete(remote.name);
         const nextRevalidation = createPendingRevalidation();
         pendingRevalidations.set(remote.name, nextRevalidation);
-        try {
-          invalidateRemote(origin, remote);
-        } catch (error) {
-          pendingRevalidations.delete(remote.name);
+        const settle = () => {
+          if (pendingRevalidations.get(remote.name) === nextRevalidation) {
+            pendingRevalidations.delete(remote.name);
+          }
           nextRevalidation.resolve();
+        };
+        try {
+          if (await keepsLoadedRemote(origin, remote.name, fetchOptions)) {
+            lastLoadedAt.set(remote.name, Date.now());
+            settle();
+          } else {
+            nextRevalidation.checking = false;
+            invalidateRemote(origin, remote);
+          }
+        } catch (error) {
+          settle();
           throw error;
         }
       }
@@ -665,12 +813,17 @@ function createRevalidationHooks(maxAgeMs: number) {
     afterLoadRemote({ origin, remote, error }) {
       if (!remote) return;
       const pendingRevalidations = getPendingRevalidations(origin);
+      const pendingRevalidation = pendingRevalidations.get(remote.name);
+      // A load that began before the check: the check decides whether its container stays.
+      if (pendingRevalidation?.checking) return;
       const lastLoadedAt = getLastLoadedAt(origin);
       if (!error && !lastLoadedAt.has(remote.name)) lastLoadedAt.set(remote.name, Date.now());
-      const pendingRevalidation = pendingRevalidations.get(remote.name);
       if (pendingRevalidation) {
         pendingRevalidations.delete(remote.name);
         pendingRevalidation.resolve();
+        // What the check read is only for this revalidation's reload.
+        const loaded = remoteVersions.get(origin)?.get(remote.name);
+        if (loaded) loaded.reread = undefined;
       }
     },
   } satisfies Pick<ModuleFederationRuntimePlugin, "beforeRequest" | "afterLoadRemote">;
@@ -695,6 +848,8 @@ function createRevalidationHooks(maxAgeMs: number) {
 }
 
 interface PendingRevalidation {
+  /** The remote is still being read; it is not invalidated yet. */
+  checking: boolean;
   promise: Promise<void>;
   resolve: () => void;
 }
@@ -704,7 +859,7 @@ function createPendingRevalidation(): PendingRevalidation {
   const promise = new Promise<void>((complete) => {
     resolve = complete;
   });
-  return { promise, resolve };
+  return { checking: true, promise, resolve };
 }
 
 function findRemote(origin: ModuleFederation, id: string) {
@@ -720,8 +875,10 @@ function invalidateRemote(
   origin: ModuleFederation,
   remote: ModuleFederation["options"]["remotes"][number],
 ) {
+  // Decided by the loader that loaded the remote, not its declared type: Rsbuild registers
+  // `name@…/mf-manifest.json` remotes as `global`, even when the manifest names an ES module.
   if (
-    (remote.type === "module" || remote.type === "esm") &&
+    remoteVersions.get(origin)?.get(remote.name)?.vite &&
     "entry" in remote &&
     typeof remote.entry === "string"
   ) {
