@@ -14,7 +14,13 @@ import {
   SERVER_CONTAINER_RPC,
   SERVER_FN_BASE_DEFINE,
 } from "./server-container";
-import { defaultShared, eagerShared, resolveShared, tanstackStartSharedPackages } from "./shared";
+import {
+  defaultShared,
+  eagerShared,
+  resolveShared,
+  SERVER_CONTAINER_FILENAME,
+  tanstackStartSharedPackages,
+} from "./shared";
 import {
   createRemoteStylesheetResolverModule,
   REMOTE_STYLESHEET_RESOLVER_MODULE,
@@ -54,11 +60,6 @@ export type TanStackStartRsbuildModuleFederationOptions = {
   server?: ServerFederationOptions | true;
 };
 
-// The server container sits next to the manifest, like a Vite remote's SSR entry. Hosts
-// resolve its chunks from either the container URL (Module Federation's Node runtime) or
-// the manifest URL (`@module-federation/vite`), so both must share a directory. The
-// extension says the container is CommonJS.
-const SERVER_CONTAINER_FILENAME = "remoteEntry.ssr.cjs";
 const SERVER_CHUNK_DIR = "ssr";
 const SERVER_CONTAINER_ENVIRONMENT = "mf-server";
 const NODE_ENTRY_LOADER = "@module-federation/tanstack/node-entry-loader";
@@ -169,6 +170,10 @@ export function tanstackStartModuleFederation({
         forceCommonJsOutput,
       }),
     );
+    const maxAgeMs = ssrEntryLoader?.maxAgeMs;
+    if (maxAgeMs !== undefined && maxAgeMs >= 0 && Number.isFinite(maxAgeMs)) {
+      plugins.push(remoteRefreshPlugin({ environment: serverEnvironment, maxAgeMs }));
+    }
   }
 
   return plugins;
@@ -472,6 +477,9 @@ function externalizeSharedConfig(value: unknown): unknown {
   return { ...config, import: config.import ?? false };
 }
 
+const BUNDLER_REMOTES_RUNTIME =
+  /[\\/]@module-federation[\\/]webpack-bundler-runtime[\\/]dist[\\/]remotes\.c?js$/;
+const REFRESH_FAILED = "A remote could not be refreshed. Its loaded version stays in use.";
 const REMOTE_FAILURE_FACTORY = /(webpackRequire\.m\[id\]\s*=\s*\(\)\s*=>\s*\{)(\s*throw error;)/;
 
 /**
@@ -486,14 +494,73 @@ function remoteRetryPlugin(): RsbuildPlugin {
   return {
     name: "tanstack-start-federation-remote-retry",
     setup(api) {
+      api.transform({ test: BUNDLER_REMOTES_RUNTIME }, ({ code }) =>
+        // One line, so the rest of the file keeps its positions.
+        code.replace(
+          REMOTE_FAILURE_FACTORY,
+          "$1 if (webpackRequire.c) delete webpackRequire.c[id];$2",
+        ),
+      );
+    },
+  };
+}
+
+/**
+ * Lets a server's `import("remote/Expose")` follow `ssrEntryLoader.maxAgeMs`. Module
+ * Federation's bundler runtime asks for a remote module once and then answers from the
+ * module cache, so the entry loader never gets to check an imported remote's age.
+ *
+ * This asks again on every import; the federation runtime answers from its own cache until
+ * the remote expires. A failed refresh keeps the loaded module for another `maxAgeMs`.
+ */
+function remoteRefreshPlugin({
+  environment,
+  maxAgeMs,
+}: {
+  environment: string;
+  maxAgeMs: number;
+}): RsbuildPlugin {
+  const patches: [RegExp, string][] = [
+    [
+      /if \(data\.p\) return promises\.push\(data\.p\);/,
+      `const refreshing = data.p === 1 && !(Date.now() - data.refreshFailedAt < ${maxAgeMs}); ` +
+        "if (data.p && !refreshing) return promises.push(data.p);",
+    ],
+    [
+      /webpackRequire\.m\[id\]\s*=\s*\(\)\s*=>/,
+      "if (refreshing) { data.p = 1; data.refreshFailedAt = Date.now(); " +
+        `return console.error("${REFRESH_FAILED}", error); } $&`,
+    ],
+    // A refresh evaluates the new module before it replaces the loaded one.
+    [
+      /webpackRequire\.m\[id\]\s*=\s*\(module\)\s*=>\s*\{\s*module\.exports\s*=\s*factory\(\);/,
+      "if (refreshing) { if (!factory) return; " +
+        "try { const evaluated = factory(); factory = () => evaluated; } catch (error) { " +
+        `data.refreshFailedAt = Date.now(); return console.error("${REFRESH_FAILED}", error); } } ` +
+        "if (webpackRequire.c) delete webpackRequire.c[id]; $&",
+    ],
+    // Sharing is initialized already, and doing it again would load every remote.
+    [/instance\.options\.shareStrategy === "version-first"/, "!refreshing && $&"],
+  ];
+  return {
+    name: "tanstack-start-federation-remote-refresh",
+    setup(api) {
       api.transform(
-        { test: /[\\/]@module-federation[\\/]webpack-bundler-runtime[\\/]dist[\\/]remotes\.c?js$/ },
-        ({ code }) =>
-          // One line, so the rest of the file keeps its positions.
-          code.replace(
-            REMOTE_FAILURE_FACTORY,
-            "$1 if (webpackRequire.c) delete webpackRequire.c[id];$2",
-          ),
+        { test: BUNDLER_REMOTES_RUNTIME, environments: [environment] },
+        ({ code, resource }) => {
+          // A partial patch could replace a loaded module with a failed one.
+          if (patches.every(([pattern]) => pattern.test(code))) {
+            return patches.reduce(
+              (patched, [pattern, value]) => patched.replace(pattern, value),
+              code,
+            );
+          }
+          api.logger.warn(
+            `ssrEntryLoader.maxAgeMs does not apply to import() of remotes: this adapter ` +
+              `cannot patch ${resource}. loadRemote() still picks up new versions.`,
+          );
+          return code;
+        },
       );
     },
   };

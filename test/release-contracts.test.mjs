@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
+import { bundledImport, bundlerRuntimeDist } from "./support/bundler-remotes.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const packageRoot = join(root, "packages", "tanstack");
@@ -598,6 +599,90 @@ test("Rsbuild hosts can load a remote again after it failed", () => {
       file,
     );
   }
+});
+
+test("Rsbuild SSR hosts with maxAgeMs refresh the remotes their imports loaded", async (t) => {
+  const refreshPlugins = (server) =>
+    tanstackStartRsbuildModuleFederation({ federation: rsbuildHost, server }).filter(
+      ({ name }) => name === "tanstack-start-federation-remote-refresh",
+    );
+  assert.equal(refreshPlugins(false).length, 0);
+  assert.equal(refreshPlugins(true).length, 0);
+  const maxAgeMs = 50;
+  const [plugin] = refreshPlugins({ ssrEntryLoader: { maxAgeMs } });
+  const warnings = [];
+  let transform;
+  plugin.setup({
+    logger: { warn: (message) => warnings.push(message) },
+    transform: (options, handler) => (transform = { handler, options }),
+  });
+  // A browser keeps the version its page rendered with.
+  assert.deepEqual(transform.options.environments, ["ssr"]);
+
+  const patch = (file) => {
+    const path = join(bundlerRuntimeDist, file);
+    assert.ok(transform.options.test.test(path), file);
+    const code = readFileSync(path, "utf8");
+    const patched = transform.handler({ code, resource: path });
+    assert.notEqual(patched, code, file);
+    assert.equal(patched.split("\n").length, code.split("\n").length, `${file} keeps its lines`);
+    return { path, patched };
+  };
+  patch("remotes.js");
+  const { path, patched } = patch("remotes.cjs");
+  assert.deepEqual(warnings, []);
+  // Another bundler runtime version is left as it is, with a warning.
+  const resource = "/node_modules/@module-federation/webpack-bundler-runtime/dist/remotes.js";
+  assert.equal(transform.handler({ code: "if (data.p) return;", resource }), "if (data.p) return;");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /maxAgeMs/);
+  assert.ok(warnings[0].includes(resource));
+
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  let version = "v1";
+  let loads = 0;
+  let sharingInits = 0;
+  const instance = {
+    options: { shareStrategy: "version-first" },
+    sharedHandler: { initializeSharing: () => sharingInits++ },
+    async loadRemote(id) {
+      loads++;
+      const loaded = version;
+      if (loaded === "offline") throw new Error("remote offline");
+      return () => {
+        if (loaded === "broken") throw new Error("expose failed");
+        return `${id} ${loaded}`;
+      };
+    },
+  };
+  const importCard = bundledImport(path, patched, instance);
+
+  assert.equal(await importCard(), "remote/Card v1");
+  version = "v2";
+  assert.deepEqual(await Promise.all([importCard(), importCard()]), [
+    "remote/Card v2",
+    "remote/Card v2",
+  ]);
+  assert.equal(loads, 2, "concurrent imports share one load");
+
+  // An outage keeps the loaded version, and is not retried before maxAgeMs.
+  const { mock } = t.mock.method(console, "error", () => {});
+  version = "offline";
+  assert.equal(await importCard(), "remote/Card v2");
+  assert.match(mock.calls[0].arguments[1].message, /^remote offline/);
+  version = "v3";
+  assert.equal(await importCard(), "remote/Card v2");
+  assert.equal(loads, 3);
+  // So does a version whose module fails to evaluate.
+  now += maxAgeMs;
+  version = "broken";
+  assert.equal(await importCard(), "remote/Card v2");
+  assert.match(mock.calls[1].arguments[1].message, /^expose failed/);
+  now += maxAgeMs;
+  version = "v3";
+  assert.equal(await importCard(), "remote/Card v3");
+  assert.equal(sharingInits, 1, "a refresh does not initialize every remote's shares again");
 });
 
 test("Rsbuild SSR remotes ship a Node container with the browser assets", async () => {

@@ -79,7 +79,10 @@ tanstackStartModuleFederation({
 Vite's `maxAgeMs` revalidation is version-aware when the remote is resolved
 from an `mf-manifest.json`. Convention-resolved or direct server-entry URLs do
 not provide a remote version; use a manifest URL or call the Vite loader's
-explicit `revalidate()` when those URLs must be refreshed.
+explicit `revalidate()` when those URLs must be refreshed. Only `loadRemote()`
+picks up the new version: on a Vite host, `import("remote/Expose")` is an ES
+module that Node evaluates once, so it keeps the first version, also in
+`lazyRemote`.
 
 The wrapper omits the global Module Federation `target` option. TanStack
 Start's client and SSR environments need `@module-federation/vite` to select
@@ -246,18 +249,30 @@ tanstackStartModuleFederation({
 ```
 
 For an Rsbuild host, when `maxAgeMs` expires, the adapter invalidates the
-Module Federation remote container cache. Vite remotes also invalidate the Vite
-SSR entry-loader cache; the option is forwarded to that loader. `strategy` and
+Module Federation remote container cache, and for a Vite remote the Vite SSR
+entry-loader cache, only when the remote's manifest or server entry changed.
+While they cannot be fetched, the loaded version stays. This applies to this
+adapter's Rsbuild remotes and to Vite remotes declared by `mf-manifest.json` or
+a `.ssr.js` entry. Other remotes, Vite development entries, and remotes that
+load remotes of their own are invalidated at every expiry. Every loaded version
+of a Vite remote stays in memory until the host restarts. The option is also
+forwarded to the Vite SSR entry loader. `strategy` and
 `fetchMaxBytes` apply to Vite SSR entries, while `fetchTimeoutMs` applies to
 both Vite and CommonJS server-entry requests. Set either limit to `0` to
 disable it. Concurrent requests for an expired remote share one revalidation
 request on this adapter path.
 
+On the server, `loadRemote()`, `import("remote/Expose")`, and `lazyRemote`'s
+`preload()` pick up the new version; a static `import` keeps the first one, so
+import exposes that share state, such as a context and its consumers, the same
+way. When a refresh fails, `import()` logs the error and keeps its loaded
+version for another `maxAgeMs`.
+
 Revalidation makes subsequent loads use the new remote entry and exposed
 modules, but does not safely replace already loaded process-level shared
 singletons such as React. Restart the host process after changing a shared
 singleton's version or implementation. For Rsbuild/CommonJS remotes,
-expiration also re-evaluates the downloaded server entry with a forced
+invalidation also re-evaluates the downloaded server entry with a forced
 container re-registration. Module-scope side effects in a remote (for example
 timers or process listeners) are not automatically disposed, so use
 revalidation only for remotes whose evaluation is safe to repeat.
