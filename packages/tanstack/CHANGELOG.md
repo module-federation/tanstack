@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.2 (2027-01-01)
+
+## What's Changed
+* chore(deps): update pnpm to v12.31.0 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/91
+* fix(deps): update dependency @module-federation/vite to v1.26.3 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/92
+* chore(deps): update amannn/action-semantic-pull-request action to v6.1.5 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/94
+* chore(deps): update dependency oxfmt to v0.85.0 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/95
+* chore(deps): update dependency oxlint to v1.100.0 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/96
+* chore(deps): update dependency turbo to v2.11.18 by @renovate[bot] in https://github.com/module-federation/tanstack/pull/97
+
+
+**Full Changelog**: https://github.com/module-federation/tanstack/compare/0.5.1...0.5.2
+
 ## 0.5.1 (2026-12-27)
 
 ## What's Changed
